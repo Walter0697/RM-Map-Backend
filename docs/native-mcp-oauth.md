@@ -66,7 +66,12 @@ are supported. No wildcard redirects or implicit flow.
 
 For a hosted client that requires credentials, configure the optional confidential
 client through Infisical. The client ID and secret must be configured together;
-redirect URIs are an exact comma- or newline-separated allowlist. The token
+redirect URIs are an exact allowlist. Use comma/newline-separated URLs or a JSON
+array of strings, for example `["https://client.example/callback","https://other.example/callback"]`.
+The backend refreshes the MCP OAuth settings from Infisical within 30 seconds;
+callback changes do not require restarting the backend. A rejected callback logs
+hash prefixes for the submitted and allowed URLs, never the raw URLs or credentials.
+The token
 endpoint accepts either HTTP Basic authentication or the `client_secret` form
 field. Existing dynamic registrations remain public clients and continue to use
 `token_endpoint_auth_method=none`.
