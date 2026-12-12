@@ -5,7 +5,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"mapmarker/backend/config"
 )
@@ -147,4 +149,52 @@ func TestSecretResolverRequiresValue(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "APIFY_TOKEN") {
 		t.Fatalf("expected missing secret error, got %v", err)
 	}
+}
+
+func TestInfisicalOAuthSnapshotRefreshRemovesOldValues(t *testing.T) {
+	const key = "MCP_OAUTH_CONFIDENTIAL_REDIRECT_URIS"
+	const first = "https://client.example/first"
+	const both = "https://client.example/first,https://client.example/second"
+	var version atomic.Int32
+	var reads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/auth/universal-auth/login":
+			_, _ = w.Write([]byte(`{"accessToken":"test-token","expiresIn":3600}`))
+		case "/api/v3/secrets/raw":
+			reads.Add(1)
+			switch version.Load() {
+			case 0:
+				_, _ = w.Write([]byte(`{"secrets":[{"secretKey":"` + key + `","secretValue":"` + first + `"}]}`))
+			case 1:
+				_, _ = w.Write([]byte(`{"secrets":[{"secretKey":"` + key + `","secretValue":"` + both + `"}]}`))
+			default:
+				_, _ = w.Write([]byte(`{"secrets":[]}`))
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	resolver := newInfisicalSecretResolver(config.InfisicalSetting{
+		Enable: true, SiteURL: server.URL, ProjectID: "project",
+		Environment: "test", SecretPath: "/", ClientID: "client", ClientSecret: "test-only",
+	}, server.Client(), time.Minute)
+	ctx := context.Background()
+	assertValue := func(expected string, expectedReads int32) {
+		t.Helper()
+		v, err := resolver.Resolve(ctx, key)
+		if v != expected || (err != nil) != (expected == "") || reads.Load() != expectedReads {
+			t.Fatalf("value=%q error=%v reads=%d; wanted %q with %d reads", v, err, reads.Load(), expected, expectedReads)
+		}
+	}
+	assertValue(first, 1)
+	version.Store(1)
+	assertValue(first, 1)
+	resolver.snapshotUntil = time.Time{}
+	assertValue(both, 2)
+	version.Store(2)
+	resolver.snapshotUntil = time.Time{}
+	assertValue("", 3)
+	assertValue("", 3) // Missing values share the refreshed snapshot.
 }

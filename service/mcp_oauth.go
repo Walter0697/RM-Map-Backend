@@ -33,6 +33,7 @@ import (
 const mcpBrowserCookie = "__Host-rm-mcp-consent"
 const mcpBrowserSessionCookie = "rm-browser-session"
 const mcpMaxOAuthStateLength = 4096
+const mcpOAuthInfisicalTTL = 30 * time.Second
 
 var mcpScopes = []string{"markers:read", "schedules:read", "stations:read", "settings:read", "travel-plans:read", "schedules:write", "travel-plans:write", "static-preview:generate"}
 
@@ -61,7 +62,7 @@ func mcpSecret(name string) string {
 	setting := config.Data.Infisical
 	mcpSecretResolverMu.Lock()
 	if mcpSecretResolver == nil || mcpSecretResolverSetting != setting {
-		mcpSecretResolver = NewSecretResolver(setting, http.DefaultClient)
+		mcpSecretResolver = newInfisicalSecretResolver(setting, &http.Client{Timeout: 3 * time.Second}, mcpOAuthInfisicalTTL)
 		mcpSecretResolverSetting = setting
 	}
 	resolver := mcpSecretResolver
@@ -85,17 +86,37 @@ func mcpConfidentialClient() (mcpConfiguredConfidentialClient, bool, error) {
 	if client.ID == "" || client.Secret == "" || rawRedirects == "" {
 		return client, false, errors.New("MCP confidential client requires ID, secret, and redirect URIs")
 	}
-	for _, raw := range strings.FieldsFunc(rawRedirects, func(r rune) bool { return r == ',' || r == '\n' || r == '\r' }) {
-		redirect := strings.TrimSpace(raw)
-		if redirect == "" || !validMCPRedirect(redirect) {
-			return client, false, errors.New("MCP confidential client has an invalid redirect URI")
-		}
-		client.RedirectURIs = append(client.RedirectURIs, redirect)
+	redirects, err := mcpParseConfidentialRedirects(rawRedirects)
+	if err != nil {
+		return client, false, err
 	}
-	if len(client.RedirectURIs) == 0 || len(client.RedirectURIs) > 10 {
-		return client, false, errors.New("MCP confidential client must have 1 to 10 redirect URIs")
-	}
+	client.RedirectURIs = redirects
 	return client, true, nil
+}
+
+// Accept the legacy delimited secret or a JSON array. Match the resulting
+// URLs verbatim; do not normalize paths, origins, encoding, or query strings.
+func mcpParseConfidentialRedirects(raw string) ([]string, error) {
+	raw = strings.TrimSpace(raw)
+	var redirects []string
+	if strings.HasPrefix(raw, "[") {
+		if err := json.Unmarshal([]byte(raw), &redirects); err != nil {
+			return nil, errors.New("MCP confidential client redirect URIs must be a JSON array of URL strings")
+		}
+	} else {
+		redirects = strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == '\n' || r == '\r' })
+	}
+	if len(redirects) == 0 || len(redirects) > 10 {
+		return nil, errors.New("MCP confidential client must have 1 to 10 redirect URIs")
+	}
+	for i, redirect := range redirects {
+		redirect = strings.TrimSpace(redirect)
+		if !validMCPRedirect(redirect) {
+			return nil, errors.New("MCP confidential client has an invalid redirect URI")
+		}
+		redirects[i] = redirect
+	}
+	return redirects, nil
 }
 
 func mcpConfidentialRedirectAllowed(client mcpConfiguredConfidentialClient, redirectURI string) bool {
@@ -444,6 +465,11 @@ func MCPAuthorize(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !matched {
+		allowedHashes := make([]string, 0, len(redirects))
+		for _, uri := range redirects {
+			allowedHashes = append(allowedHashes, mcpDiagnosticHashPrefix(uri))
+		}
+		log.Printf("mcp authorize rejected reason=redirect_uri_mismatch client_id_hash_prefix=%s redirect_uri_hash_prefix=%s allowed_redirect_hash_prefixes=%v", mcpDiagnosticHashPrefix(c.ID), mcpDiagnosticHashPrefix(q.Get("redirect_uri")), allowedHashes)
 		mcpError(w, 400, "invalid_redirect_uri")
 		return
 	}

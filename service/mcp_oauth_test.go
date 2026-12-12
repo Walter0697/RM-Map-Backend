@@ -331,6 +331,43 @@ func TestMCPOAuthDatabaseSecurity(t *testing.T) {
 		t.Fatal("cross-relation user accepted")
 	}
 
+	t.Run("both confidential callbacks authorize without a registered row", func(t *testing.T) {
+		const first = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-first"
+		const second = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-second"
+		const clientID = "configured-confidential-client"
+		t.Setenv("MCP_OAUTH_CONFIDENTIAL_CLIENT_ID", clientID)
+		t.Setenv("MCP_OAUTH_CONFIDENTIAL_CLIENT_SECRET", "test-only")
+		t.Setenv("MCP_OAUTH_CONFIDENTIAL_REDIRECT_URIS", first+","+second)
+		t.Setenv("MCP_OAUTH_CONFIDENTIAL_CLIENT_USER_ID", strconv.FormatUint(uint64(u.ID), 10))
+		t.Setenv("MCP_OAUTH_CONFIDENTIAL_CLIENT_RELATION_ID", strconv.FormatUint(uint64(rel.ID), 10))
+		t.Setenv("MCP_OAUTH_CONFIDENTIAL_CLIENT_SCOPES", "markers:read")
+		for index, uri := range []string{first, second, second + "/"} {
+			q := url.Values{
+				"client_id": {clientID}, "redirect_uri": {uri},
+				"resource": {"https://rm.example/mcp"}, "response_type": {"code"},
+				"code_challenge_method": {"S256"}, "code_challenge": {mcpRandom()},
+				"scope": {"markers:read"}, "state": {"test-state"},
+			}
+			req := httptest.NewRequest(http.MethodGet, "https://rm.example/mcp/oauth/authorize?"+q.Encode(), nil)
+			rec := httptest.NewRecorder()
+			MCPAuthorize(rec, req)
+			if index == 2 {
+				if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "invalid_redirect_uri") {
+					t.Fatalf("modified callback was not rejected: %d %s", rec.Code, rec.Body.String())
+				}
+				continue
+			}
+			loc, err := url.Parse(rec.Header().Get("Location"))
+			if rec.Code != http.StatusSeeOther || err != nil || loc.Query().Get("code") == "" {
+				t.Fatalf("callback %d failed: %d %s", index+1, rec.Code, rec.Body.String())
+			}
+			loc.RawQuery = ""
+			if loc.String() != uri {
+				t.Fatalf("redirect target does not match the accepted callback")
+			}
+		}
+	})
+
 	// Consent cannot be driven by an unrelated browser or forged form.
 	browser := mcpRandom()
 	pending := dbmodel.MCPOAuthRequest{ID: mcpRandom(), ClientID: "consent-client", BrowserHash: mcpHash(browser), CodeHash: mcpHash(mcpRandom()), Resource: "https://rm.example/mcp", RedirectURI: "https://client.example/cb", Scope: "markers:read", ExpiresAt: time.Now().Add(time.Minute)}
@@ -469,5 +506,33 @@ func TestMCPOAuthRateLimit(t *testing.T) {
 	r.Header.Set("X-Forwarded-For", "203.0.113.1")
 	if mcpRateLimit(httptest.NewRecorder(), r, operation, 2) {
 		t.Fatal("untrusted forwarded header bypassed limit")
+	}
+}
+
+func TestMCPParseMultipleConfidentialRedirects(t *testing.T) {
+	const first = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-first"
+	const second = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-second"
+	for name, raw := range map[string]string{
+		"comma":      first + ", " + second,
+		"newline":    first + "\r\n" + second,
+		"JSON array": `["` + first + `","` + second + `"]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			list, err := mcpParseConfidentialRedirects(raw)
+			if err != nil || len(list) != 2 || list[0] != first || list[1] != second {
+				t.Fatalf("could not read both callbacks: %v, %v", list, err)
+			}
+			client := mcpConfiguredConfidentialClient{RedirectURIs: list}
+			if !mcpConfidentialRedirectAllowed(client, first) || !mcpConfidentialRedirectAllowed(client, second) ||
+				mcpConfidentialRedirectAllowed(client, second+"/") ||
+				mcpConfidentialRedirectAllowed(client, second+"?extra=1") {
+				t.Fatal("callback matching was not exact")
+			}
+		})
+	}
+	for _, raw := range []string{`[]`, `["` + first + `",null]`, `["` + first + `", tru]`, "https://*.example/callback#fragment"} {
+		if _, err := mcpParseConfidentialRedirects(raw); err == nil {
+			t.Fatalf("invalid callback configuration accepted: %q", raw)
+		}
 	}
 }

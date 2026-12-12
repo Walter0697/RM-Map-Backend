@@ -29,13 +29,24 @@ type infisicalSecretResolver struct {
 	accessToken string
 	tokenUntil  time.Time
 	secrets     map[string]string
+
+	// An opt-in TTL for callers whose settings must refresh at runtime.
+	// Serialize snapshot refreshes; access token storage still uses mu.
+	snapshotMu    sync.Mutex
+	snapshotTTL   time.Duration
+	snapshotUntil time.Time
+	snapshotErr   error
 }
 
 func NewSecretResolver(setting config.InfisicalSetting, client *http.Client) SecretResolver {
+	return newInfisicalSecretResolver(setting, client, 0)
+}
+
+func newInfisicalSecretResolver(setting config.InfisicalSetting, client *http.Client, ttl time.Duration) *infisicalSecretResolver {
 	if client == nil {
 		client = http.DefaultClient
 	}
-	return &infisicalSecretResolver{setting: setting, client: client, secrets: make(map[string]string)}
+	return &infisicalSecretResolver{setting: setting, client: client, secrets: make(map[string]string), snapshotTTL: ttl}
 }
 
 func (resolver *infisicalSecretResolver) Resolve(ctx context.Context, name string) (string, error) {
@@ -66,6 +77,24 @@ func (resolver *infisicalSecretResolver) Resolve(ctx context.Context, name strin
 }
 
 func (resolver *infisicalSecretResolver) resolveInfisical(ctx context.Context, name string) (string, error) {
+	if resolver.snapshotTTL > 0 {
+		resolver.snapshotMu.Lock()
+		defer resolver.snapshotMu.Unlock()
+		if !time.Now().Before(resolver.snapshotUntil) {
+			values, err := resolver.fetchInfisical(ctx, name)
+			// Replace, rather than merge, so removed callback URLs cannot linger.
+			resolver.secrets = values
+			resolver.snapshotErr = err
+			ttl := resolver.snapshotTTL
+			if err != nil && ttl > 2*time.Second {
+				// Avoid repeated secret-service calls during a brief outage.
+				ttl = 2 * time.Second
+			}
+			resolver.snapshotUntil = time.Now().Add(ttl)
+		}
+		return resolver.secrets[name], resolver.snapshotErr
+	}
+
 	resolver.mu.Lock()
 	if value, ok := resolver.secrets[name]; ok {
 		resolver.mu.Unlock()
@@ -73,21 +102,34 @@ func (resolver *infisicalSecretResolver) resolveInfisical(ctx context.Context, n
 	}
 	resolver.mu.Unlock()
 
+	values, err := resolver.fetchInfisical(ctx, name)
+	if err != nil {
+		return "", err
+	}
+	resolver.mu.Lock()
+	defer resolver.mu.Unlock()
+	for key, value := range values {
+		resolver.secrets[key] = value
+	}
+	return resolver.secrets[name], nil
+}
+
+func (resolver *infisicalSecretResolver) fetchInfisical(ctx context.Context, name string) (map[string]string, error) {
 	if strings.TrimSpace(resolver.setting.SiteURL) == "" ||
 		strings.TrimSpace(resolver.setting.ProjectID) == "" ||
 		strings.TrimSpace(resolver.setting.Environment) == "" ||
 		strings.TrimSpace(resolver.setting.ClientID) == "" {
-		return "", fmt.Errorf("Infisical configuration is incomplete for secret %s", name)
+		return nil, fmt.Errorf("Infisical configuration is incomplete for secret %s", name)
 	}
 
 	token, err := resolver.getAccessToken(ctx)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
 	endpoint, err := url.Parse(strings.TrimRight(resolver.setting.SiteURL, "/") + "/api/v3/secrets/raw")
 	if err != nil {
-		return "", fmt.Errorf("build Infisical secrets URL: %w", err)
+		return nil, fmt.Errorf("build Infisical secrets URL: %w", err)
 	}
 	query := endpoint.Query()
 	query.Set("workspaceId", resolver.setting.ProjectID)
@@ -97,24 +139,24 @@ func (resolver *infisicalSecretResolver) resolveInfisical(ctx context.Context, n
 
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
-		return "", fmt.Errorf("create Infisical secrets request: %w", err)
+		return nil, fmt.Errorf("create Infisical secrets request: %w", err)
 	}
 	request.Header.Set("Authorization", "Bearer "+token)
 	response, err := resolver.client.Do(request)
 	if err != nil {
-		return "", fmt.Errorf("fetch Infisical secret %s: %w", name, err)
+		return nil, fmt.Errorf("fetch Infisical secret %s: %w", name, err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return "", fmt.Errorf("fetch Infisical secret %s returned HTTP %d", name, response.StatusCode)
+		return nil, fmt.Errorf("fetch Infisical secret %s returned HTTP %d", name, response.StatusCode)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(response.Body, maxSecretResponseBytes+1))
 	if err != nil {
-		return "", fmt.Errorf("read Infisical secret response: %w", err)
+		return nil, fmt.Errorf("read Infisical secret response: %w", err)
 	}
 	if int64(len(body)) > maxSecretResponseBytes {
-		return "", fmt.Errorf("Infisical secret response exceeds size limit")
+		return nil, fmt.Errorf("Infisical secret response exceeds size limit")
 	}
 	var payload struct {
 		Secrets []struct {
@@ -123,14 +165,13 @@ func (resolver *infisicalSecretResolver) resolveInfisical(ctx context.Context, n
 		} `json:"secrets"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
-		return "", fmt.Errorf("decode Infisical secret response: %w", err)
+		return nil, fmt.Errorf("decode Infisical secret response: %w", err)
 	}
-	resolver.mu.Lock()
-	defer resolver.mu.Unlock()
+	values := make(map[string]string, len(payload.Secrets))
 	for _, secret := range payload.Secrets {
-		resolver.secrets[secret.Key] = secret.Value
+		values[secret.Key] = secret.Value
 	}
-	return resolver.secrets[name], nil
+	return values, nil
 }
 
 func (resolver *infisicalSecretResolver) getAccessToken(ctx context.Context) (string, error) {
